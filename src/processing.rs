@@ -6,6 +6,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use rubato::{
+    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
+};
 use serde::Serialize;
 use symphonia::{
     core::{
@@ -140,11 +143,7 @@ fn decode_to_stereo_at_rate(path: &Path, target_sample_rate: u32) -> Result<Vec<
     if decoded.sample_rate == target_sample_rate {
         Ok(decoded.samples)
     } else {
-        Ok(resample_linear_stereo(
-            &decoded.samples,
-            decoded.sample_rate,
-            target_sample_rate,
-        ))
+        resample_sinc_stereo(&decoded.samples, decoded.sample_rate, target_sample_rate)
     }
 }
 
@@ -240,31 +239,114 @@ fn append_as_stereo(input: &[f32], channels: usize, output: &mut Vec<f32>) {
     }
 }
 
-fn resample_linear_stereo(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
+fn resample_sinc_stereo(samples: &[f32], from_rate: u32, to_rate: u32) -> Result<Vec<f32>> {
     if samples.is_empty() || from_rate == to_rate {
-        return samples.to_vec();
+        return Ok(samples.to_vec());
     }
 
     let input_frames = samples.len() / 2;
-    if input_frames < 2 {
-        return samples.to_vec();
+    if input_frames == 0 {
+        return Ok(Vec::new());
     }
 
-    let output_frames = ((input_frames as u64 * to_rate as u64) / from_rate as u64).max(1) as usize;
-    let ratio = from_rate as f64 / to_rate as f64;
-    let mut output = Vec::with_capacity(output_frames * 2);
+    let output_frames = ((input_frames as u128 * to_rate as u128 + from_rate as u128 / 2)
+        / from_rate as u128)
+        .max(1) as usize;
+    let mut input = deinterleave_stereo(samples);
+    let ratio = to_rate as f64 / from_rate as f64;
+    let chunk_size = input_frames.clamp(1, 4096);
+    let params = SincInterpolationParameters {
+        sinc_len: 256,
+        f_cutoff: 0.95,
+        oversampling_factor: 256,
+        interpolation: SincInterpolationType::Cubic,
+        window: WindowFunction::BlackmanHarris2,
+    };
+    let mut resampler = SincFixedIn::<f32>::new(ratio, 1.0, params, chunk_size, 2)
+        .context("failed to create high-quality sinc resampler")?;
+    let output_delay = resampler.output_delay();
+    let needed_frames = output_frames + output_delay;
+    let mut output = vec![
+        Vec::with_capacity(needed_frames + chunk_size),
+        Vec::with_capacity(needed_frames + chunk_size),
+    ];
+    let mut position = 0usize;
 
-    for out_frame in 0..output_frames {
-        let position = out_frame as f64 * ratio;
-        let left_index = position.floor() as usize;
-        let right_index = (left_index + 1).min(input_frames - 1);
-        let fraction = (position - left_index as f64) as f32;
+    while input_frames - position >= chunk_size {
+        let input_chunk = [
+            &input[0][position..position + chunk_size],
+            &input[1][position..position + chunk_size],
+        ];
+        let chunk = resampler
+            .process(&input_chunk[..], None)
+            .context("sinc resampling failed")?;
+        append_resampled_channels(&mut output, chunk);
+        position += chunk_size;
+    }
 
-        for channel in 0..2 {
-            let a = samples[left_index * 2 + channel];
-            let b = samples[right_index * 2 + channel];
-            output.push(a + (b - a) * fraction);
+    if position < input_frames {
+        let input_chunk = [&input[0][position..], &input[1][position..]];
+        let chunk = resampler
+            .process_partial(Some(&input_chunk[..]), None)
+            .context("sinc resampling of final partial chunk failed")?;
+        append_resampled_channels(&mut output, chunk);
+    }
+
+    let mut flush_attempts = 0usize;
+    while output[0].len() < needed_frames && flush_attempts < 32 {
+        let before = output[0].len();
+        let chunk = resampler
+            .process_partial(None::<&[Vec<f32>]>, None)
+            .context("sinc resampling flush failed")?;
+        append_resampled_channels(&mut output, chunk);
+
+        if output[0].len() == before {
+            break;
         }
+
+        flush_attempts += 1;
+    }
+
+    if output[0].len() < needed_frames || output[1].len() < needed_frames {
+        bail!(
+            "sinc resampler produced too few frames: expected at least {}, got {}",
+            needed_frames,
+            output[0].len().min(output[1].len())
+        );
+    }
+
+    input.clear();
+    Ok(interleave_stereo(
+        &output[0][output_delay..output_delay + output_frames],
+        &output[1][output_delay..output_delay + output_frames],
+    ))
+}
+
+fn deinterleave_stereo(samples: &[f32]) -> Vec<Vec<f32>> {
+    let frames = samples.len() / 2;
+    let mut channels = vec![Vec::with_capacity(frames), Vec::with_capacity(frames)];
+
+    for frame in samples.chunks_exact(2) {
+        channels[0].push(frame[0]);
+        channels[1].push(frame[1]);
+    }
+
+    channels
+}
+
+fn append_resampled_channels(output: &mut [Vec<f32>], chunk: Vec<Vec<f32>>) {
+    for (channel_output, channel_chunk) in output.iter_mut().zip(chunk) {
+        channel_output.extend(channel_chunk);
+    }
+}
+
+fn interleave_stereo(left: &[f32], right: &[f32]) -> Vec<f32> {
+    let frames = left.len().min(right.len());
+    let mut output = Vec::with_capacity(frames * 2);
+
+    for frame in 0..frames {
+        output.push(left[frame]);
+        output.push(right[frame]);
     }
 
     output
@@ -434,5 +516,28 @@ fn gain_to_db(gain: f32) -> f32 {
         f32::NEG_INFINITY
     } else {
         20.0 * gain.log10()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sinc_resampler_preserves_expected_stereo_length() {
+        let input_frames = 4410;
+        let mut samples = Vec::with_capacity(input_frames * 2);
+
+        for frame in 0..input_frames {
+            let phase = frame as f32 / 44_100.0 * 440.0 * std::f32::consts::TAU;
+            let value = phase.sin() * 0.25;
+            samples.push(value);
+            samples.push(-value);
+        }
+
+        let output = resample_sinc_stereo(&samples, 44_100, 48_000).unwrap();
+
+        assert_eq!(output.len(), 4800 * 2);
+        assert!(output.iter().all(|sample| sample.is_finite()));
     }
 }
