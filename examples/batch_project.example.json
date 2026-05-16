@@ -1,0 +1,17 @@
+{
+  "title": "Codec Comparison",
+  "default_trials": 8,
+  "groups": [
+    {
+      "name": "Track 01",
+      "a": "/absolute/path/to/reference.wav",
+      "b": "/absolute/path/to/encoded.mp3",
+      "trials": 8
+    },
+    {
+      "name": "Track 02",
+      "a": "relative/reference.flac",
+      "b": "relative/encoded.m4a"
+    }
+  ]
+}
